@@ -49,13 +49,16 @@ class SponsorBlockClient(
     private val fetchExecutor: ExecutorService = newSingleThreadExecutor("SponsorBlock-fetch")
     private val closed = AtomicBoolean(false)
 
-    fun endpointForBvid(bvid: String): String {
+    fun endpointForBvid(bvid: String): String = endpointFor(config.serverAddress, bvid)
+
+    /** 指定服务地址的接口 endpoint（备用地址走同一路径）。 */
+    fun endpointFor(serverAddress: String, bvid: String): String {
         val prefix = HashUtils.videoIdHashPrefix(bvid)
-        return "${config.serverAddress.trimEnd('/')}/api/skipSegments/$prefix"
+        return "${serverAddress.trimEnd('/')}/api/skipSegments/$prefix"
     }
 
     /**
-     * 拉取片段。失败(网络 IO 异常)时最多重试 2 次(共 3 次尝试);
+     * 拉取片段。主服务失败时切到备用服务；两者都不通时对主服务做有限重试。
      * 最终仍失败返回 statusCode=-1,不抛异常。
      */
     override fun fetchSkipSegments(query: SponsorBlockQuery, ignoreCache: Boolean): FetchResult {
@@ -64,17 +67,59 @@ class SponsorBlockClient(
             return FETCH_FAILURE
         }
         return runOn(fetchExecutor, "fetch", FETCH_FAILURE) {
-            retryRequest(
-                maxRetries = FETCH_MAX_ATTEMPTS,
-                onFailure = { FETCH_FAILURE },
-            ) {
-                fetchSegmentsInternal(query, ignoreCache)
-            }
+            fetchSegmentsWithFallback(query, ignoreCache)
         }
     }
 
-    private fun fetchSegmentsInternal(query: SponsorBlockQuery, ignoreCache: Boolean): FetchResult {
-        val url = URL(endpointForBvid(query.bvid))
+    /**
+     * 主/备服务依次尝试。
+     *
+     * - 网络异常 / 5xx / 2xx 但响应不可解析(CDN 错误页) → 换下一个地址；
+     * - 404 表示该前缀下没有片段，属于正常结果，立即返回，不换源；
+     * - 其它 4xx 是请求语义问题，换源也不会变好，直接返回。
+     *
+     * 每次请求的超时是 5 秒，所以**不做「主服务重试多次再换源」**：那会把片段拉取
+     * 拖到片段开始之后，表现为「该跳的时候没跳」。两个地址都失败后才做有限重试。
+     */
+    private fun fetchSegmentsWithFallback(query: SponsorBlockQuery, ignoreCache: Boolean): FetchResult {
+        var lastFailure = FETCH_FAILURE
+        for (serverAddress in serverCandidates()) {
+            val result = try {
+                fetchOnce(serverAddress, query, ignoreCache)
+            } catch (e: Exception) {
+                log("fetch from $serverAddress failed: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            } ?: continue
+            if (result.isSuccess && !result.parseFailed) return result
+            if (result.isSuccess || result.statusCode in 500..599) {
+                // 服务端异常 / 坏响应:留作兜底结果,继续试下一个地址
+                lastFailure = result
+                continue
+            }
+            return result
+        }
+        // 主备都不通:回到主地址做有限重试(沿用旧的网络异常重试语义)
+        return retryRequest(FETCH_MAX_ATTEMPTS, { lastFailure }) {
+            fetchOnce(config.serverAddress, query, ignoreCache)
+                ?: lastFailure
+        }
+    }
+
+    /** 去重后的服务地址列表（主服务在前）。 */
+    private fun serverCandidates(): List<String> =
+        linkedSetOf(config.serverAddress, config.backupServerAddress).filter { it.isNotBlank() }
+
+    /**
+     * 向单个服务地址请求一次。
+     *
+     * @return 5xx 时返回 null(交给调用方换源)；网络异常向上抛，由调用方记录后换源。
+     */
+    private fun fetchOnce(
+        serverAddress: String,
+        query: SponsorBlockQuery,
+        ignoreCache: Boolean,
+    ): FetchResult? {
+        val url = URL(endpointFor(serverAddress, query.bvid))
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -90,9 +135,13 @@ class SponsorBlockClient(
 
         return try {
             val status = conn.responseCode
+            if (status >= 500) {
+                log("fetch GET $url -> status=$status (server error, trying next address)")
+                return null
+            }
             val body = readBody(conn, status, "fetch")
             log("fetch GET $url -> status=$status body=${body?.take(LOG_BODY_PREVIEW_CHARS)}")
-            // 解析失败(如 CDN 错误页 body 不是 JSON)按空结果处理,不触发重试,但标记 parseFailed
+            // 解析失败(如 CDN 错误页 body 不是 JSON)按空结果处理,但标记 parseFailed 供换源判断
             val parsed = runCatching { parseSegmentsForVideo(query.bvid, body) }
             val segments = parsed
                 .onFailure { log("parse segments failed status=$status: ${it.message}") }
@@ -340,7 +389,7 @@ class SponsorBlockClient(
 
     /*
      * 拉取接口不带任何 query 参数(历史注记,参数实测全部 400)。
-     * 真机实测（`https://bsbsb.top`）：
+     * 真机实测（`https://bsb.prts.cc`）：
      *   `?videoID=...&cid=...&actionType=skip` → HTTP 400
      *   `?videoID=...` / `?cid=...`          → HTTP 400
      *   `?actionType=skip` / 无 query         → HTTP 200（返回该 hash 前缀下所有视频的片段）

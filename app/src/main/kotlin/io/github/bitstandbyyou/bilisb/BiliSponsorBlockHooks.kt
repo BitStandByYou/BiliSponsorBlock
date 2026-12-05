@@ -16,6 +16,7 @@ import io.github.bitstandbyyou.bilisb.host.HostTargets
 import io.github.bitstandbyyou.bilisb.host.ResolvedTargets
 import io.github.bitstandbyyou.bilisb.player.PlayerBridge
 import io.github.bitstandbyyou.bilisb.player.PlayerHandle
+import io.github.bitstandbyyou.bilisb.player.PlayerProgressObserverBridge
 import io.github.bitstandbyyou.bilisb.player.VideoDirectorListener
 import io.github.bitstandbyyou.bilisb.sponsor.SponsorBlockController
 import io.github.bitstandbyyou.bilisb.ui.ProgressMarkerPainter
@@ -445,6 +446,8 @@ object BiliSponsorBlockHooks {
     /** 真正的清理：只应由 [scheduleDeferredTeardown] 的延迟任务调用。 */
     private fun performTeardown(module: XposedModule, host: Any, contextHash: Int) {
         pendingBindRef.set(null)
+        // core 上的进度观察者必须摘掉:否则旧播放器的 PlayerTimer 仍会因为它继续跑
+        PlayerProgressObserverBridge.unregister(module, contextHash)
         VideoDirectorListener.unregister(host)
         // 必须走按 hash 的清理:此间宿主 widget 多半已 detach,反射取 Context 会失败,
         // onPlayerDestroyed(host) 会把 Int 当 host 用(hash=0 → 状态不清理/静音不解除)。
@@ -454,7 +457,7 @@ object BiliSponsorBlockHooks {
 
     /**
      * 待补绑的播放器：`bindPlayerContainer` 触发时 core 往往还没注入，
-     * 这时先记下来，等第一次进度回调（那时 widget 已经有 core）再补绑。
+     * 这时先记下来，再按短间隔主动取 core 补绑（不再依赖控件进度回调）。
      */
     private data class PendingBind(
         val contextHash: Int,
@@ -465,6 +468,12 @@ object BiliSponsorBlockHooks {
 
     /** 补绑用的挂起绑定。AtomicReference 抢占式清空,避免多线程重复 completeBind。 */
     private val pendingBindRef = java.util.concurrent.atomic.AtomicReference<PendingBind?>()
+
+    /** 补绑轮询间隔：core 通常在 bind 后很快注入，400ms 足够且不会明显耗电。 */
+    private const val PENDING_BIND_RETRY_MS = 400L
+
+    /** 补绑最长等待：超过就放弃本轮（等下一次 bindPlayerContainer / 进度回调）。 */
+    private const val PENDING_BIND_MAX_WAIT_MS = 10_000L
 
     /**
      * 绑定播放器：取 Context / core 并交给 controller。
@@ -502,8 +511,12 @@ object BiliSponsorBlockHooks {
             ?: PlayerBridge.coreServiceFromDirector(VideoDirectorListener.lastDirectorService())
 
         if (core == null) {
-            pendingBindRef.set(PendingBind(contextHash, container ?: host, host, context))
+            val pending = PendingBind(contextHash, container ?: host, host, context)
+            pendingBindRef.set(pending)
             module.info("core not ready at bind time, defer binding context=$contextHash host=${host.javaClass.name}")
+            // 不能只等控件进度回调来补绑:控制栏没显示时进度文本控件不会绑定/回调,
+            // 补绑会一直等不到,跳过失效到用户点出控件为止。这里主动轮询 core。
+            schedulePendingBindRetry(module, android.os.SystemClock.uptimeMillis(), pending)
             return
         }
 
@@ -525,6 +538,10 @@ object BiliSponsorBlockHooks {
         val controller = sponsorBlockController ?: return
         val rebindContext = PlayerBridge.context(widget) ?: PlayerBridge.context(container) ?: return
         controller.bindPlayerHandle(PlayerHandle(contextHash, container, core, rebindContext))
+        // 补绑的 core 可能是新实例,进度观察者要跟着换
+        PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
+            onCoreProgress(module, hash, positionMs, durationMs)
+        }
         VideoDirectorListener.noteContextHash(contextHash)
         // 光有 handle 不够:state 只能由 onVideoIds 创建。玩家重建后 Context 实例换了
         // (contextHash 变了),director 回调却只会带着「当时」的旧 hash —— 新 context
@@ -568,6 +585,44 @@ object BiliSponsorBlockHooks {
         completeBind(module, pending.contextHash, pending.container, pending.host, core, pending.context)
     }
 
+    /**
+     * core 未就绪时的补绑重试。
+     *
+     * 旧实现只在控件进度回调里补绑；控制栏未显示时进度文本控件不会绑定/回调，
+     * 补绑就永远等不到。这里按短间隔主动从 widget / 容器 / director 服务取 core。
+     *
+     * @param expected 本次要补绑的记录；若期间来了新的绑定（引用变了），本轮直接放弃，
+     *   避免多轮重试互相覆盖。
+     */
+    private fun schedulePendingBindRetry(
+        module: XposedModule,
+        startedAtMs: Long,
+        expected: PendingBind,
+    ) {
+        mainHandler.postDelayed({
+            if (pendingBindRef.get() !== expected) return@postDelayed
+            val core = PlayerBridge.coreService(expected.host)
+                ?: PlayerBridge.coreService(expected.container)
+                ?: PlayerBridge.coreServiceFromDirector(VideoDirectorListener.lastDirectorService())
+            if (core != null) {
+                if (pendingBindRef.compareAndSet(expected, null)) {
+                    completeBind(module, expected.contextHash, expected.container, expected.host, core, expected.context)
+                }
+                return@postDelayed
+            }
+            val waited = android.os.SystemClock.uptimeMillis() - startedAtMs
+            if (waited < PENDING_BIND_MAX_WAIT_MS) {
+                schedulePendingBindRetry(module, startedAtMs, expected)
+            } else {
+                module.info(
+                    "core still not ready after ${PENDING_BIND_MAX_WAIT_MS}ms, " +
+                        "defer binding dropped context=${expected.contextHash}",
+                )
+                pendingBindRef.compareAndSet(expected, null)
+            }
+        }, PENDING_BIND_RETRY_MS)
+    }
+
     private fun completeBind(
         module: XposedModule,
         contextHash: Int,
@@ -577,6 +632,12 @@ object BiliSponsorBlockHooks {
         context: android.content.Context,
     ) {
         sponsorBlockController?.bindPlayerHandle(PlayerHandle(contextHash, container, core, context))
+
+        // 直接向 core 注册进度观察者：宿主的控制栏控件在隐藏/未绑定时不会往进度表里送数据，
+        // 只挂控件回调会导致「点了播放器让控件显示出来才跳过」。core 这条链路与控件可见性无关。
+        PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
+            onCoreProgress(module, hash, positionMs, durationMs)
+        }
 
         // 探针：从 widget 上尝试获取 director 服务。
         VideoDirectorListener.tryRegisterFromHost(module, host)
@@ -756,6 +817,23 @@ object BiliSponsorBlockHooks {
                 HookProbe.first(module, "progressNoContext:$key", 3) { target.javaClass.name }
             }
         }
+    }
+
+    /**
+     * core 进度观察者回调（[PlayerProgressObserverBridge] 注册的代理）。
+     *
+     * 与控件回调同一条决策链：参数校验口径一致，重复回调由 controller 的片段去重兜住。
+     * 这条路不依赖控制栏控件是否已绑定/可见，控制栏隐藏时也能触发跳过。
+     */
+    private fun onCoreProgress(
+        module: XposedModule,
+        contextHash: Int,
+        positionMs: Long,
+        durationMs: Long,
+    ) {
+        if (durationMs <= 0 || positionMs < 0 || positionMs > durationMs + 1000) return
+        cancelDeferredTeardown(module, contextHash)
+        sponsorBlockController?.onProgress(contextHash, positionMs, durationMs)
     }
 
     // 防止 setText 递归的标志

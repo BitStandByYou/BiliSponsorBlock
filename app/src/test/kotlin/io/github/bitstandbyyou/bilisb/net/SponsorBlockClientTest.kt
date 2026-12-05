@@ -27,7 +27,7 @@ class SponsorBlockClientTest {
     @Test
     fun endpointForBvidUsesFirstFourHexCharsOfSha256() {
         assertEquals(
-            "https://bsbsb.top/api/skipSegments/5759",
+            "https://bsb.prts.cc/api/skipSegments/5759",
             client.endpointForBvid("BV14741127BN"),
         )
         // 结尾不带任何 query(真机实测带 ?videoID= / ?cid= 会 400)。

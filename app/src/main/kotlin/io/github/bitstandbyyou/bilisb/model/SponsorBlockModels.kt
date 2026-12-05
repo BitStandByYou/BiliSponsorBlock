@@ -47,6 +47,8 @@ data class SponsorSegment(
 
 data class SponsorBlockConfig(
     val serverAddress: String = DEFAULT_SERVER_ADDRESS,
+    /** 主服务不可达或返回异常数据时的备用服务。 */
+    val backupServerAddress: String = DEFAULT_BACKUP_SERVER_ADDRESS,
     val enabled: Boolean = true,
     val autoSkip: Boolean = true,
     val enabledCategories: Set<String> = setOf(
@@ -63,6 +65,9 @@ data class SponsorBlockConfig(
 ) {
     companion object {
         /** 模块固定使用的数据服务地址(设置页不提供修改)。 */
-        const val DEFAULT_SERVER_ADDRESS = "https://bsbsb.top"
+        const val DEFAULT_SERVER_ADDRESS = "https://bsb.prts.cc"
+
+        /** 备用数据服务地址:主服务网络故障 / 5xx / 响应不可解析时切换。 */
+        const val DEFAULT_BACKUP_SERVER_ADDRESS = "https://bsb.mugendaimewtype.com"
     }
 }
