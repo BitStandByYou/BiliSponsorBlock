@@ -221,22 +221,33 @@ object HostTargets {
 
     /**
      * 覆写 `draw(Canvas)` 的进度条绘制候选（按优先级）：
-     *   g = 实色矩形轨道层（Drawable，首选）；f = SeekBar 本体（备选）。
-     * 9.12.0 实测覆写 `draw(Canvas)` 的类只有 `seek.v3.a`（热度曲线，不能挂）、`f`、`g`。
+     *   g = 实色矩形轨道层（Drawable，9.12/9.14 首选）；
+     *   f = SeekBar 本体（9.12/9.14 备选）；
+     *   ii22 = 9.24.0 的 SeekBar 基类（`PlayerSeekWidget3` / `MallPlayerSeekWidget3` 都继承它），
+     *          9.24 已删除 `seek.v3.g/f`，标记只能挂在它声明的 `draw(Canvas)` 上。
+     * 9.24.0 实测：`seek.v3` 包下不再有任何 `Drawable` 覆写 `draw(Canvas)`。
      */
     val SEEK_TRACK_CLASSES = listOf(
         "com.bilibili.playerbizcommonv2.widget.seek.v3.g",
         "com.bilibili.playerbizcommonv2.widget.seek.v3.f",
+        "ii22",
     )
     const val DRAW_METHOD = "draw"
 
     // ---------------------------------------------------------------- 「我的」页入口
 
     /**
-     * 「我的」页 adapter：9.12.0 外层类被混淆成 `tv.danmaku.bili.ui.main2.mine.d`
-     * （`HomeUserCenterAdapter$collectPageVisibility$1` 仅作为内部 lambda 名残留）。
+     * 「我的」页 adapter 候选（按优先级）。
+     *
+     * 9.12/9.14：`tv.danmaku.bili.ui.main2.mine.d` 是 adapter 外层类。
+     * 9.24.0：`mine.d` 被复用成合成 lambda（`extends Object`，只有 `invoke`），
+     * 真正的 adapter 变成 `tv.danmaku.bili.ui.main2.mine.b`
+     * （`extends RecyclerView.Adapter`，持有 `a: List<MenuGroup>`）。
+     * 因为旧名字仍然存在、`findClass` 会命中错误类，所以 [DexKitResolver] 的
+     * 存在性判定改为「候选必须是 Adapter 且带 List 字段」，不再只看类是否存在。
      */
     val MINE_ADAPTER_CLASSES = listOf(
+        "tv.danmaku.bili.ui.main2.mine.b",
         "tv.danmaku.bili.ui.main2.mine.d",
     )
 

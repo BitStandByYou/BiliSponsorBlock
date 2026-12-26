@@ -35,8 +35,8 @@ val hasReleaseSigning = releaseStorePath != null &&
     releaseKeyPassword != null
 
 // 版本单一来源（与 META-INF/xposed/module.prop 由下方 checkModuleProp 守卫一致性）
-val MODULE_VERSION_CODE = 7
-val MODULE_VERSION_NAME = "1.2.1"
+val MODULE_VERSION_CODE = 10
+val MODULE_VERSION_NAME = "1.2.1-bili9.24.0-r3"
 
 android {
     namespace = "io.github.bitstandbyyou.bilisb"

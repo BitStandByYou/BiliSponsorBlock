@@ -7,6 +7,15 @@ object SkipDecision {
     // 对应 APK 命中检测的提前量:进度回调到片段起点前一小段就触发,避免漏跳。
     private const val LOOKAHEAD_MS = 250L
 
+    /**
+     * 手动 seek 落点判定的起点前放宽量。
+     *
+     * 用户把进度条拖到片段开始前「一点」也是想看完这段（需求原话），
+     * 这段窗口内的落点按「落入该片段」处理，同样抑制本次自动跳过。
+     * 只用于手动 seek 的落点判定，不参与正常播放的命中判定。
+     */
+    const val MANUAL_SEEK_LEAD_IN_MS = 3_000L
+
     // 对应 APK `an.d()` = highlight/poi 分类,只标记不自动跳过。
     private val highlightCategory = SponsorCategories.POI_HIGHLIGHT
 
@@ -61,6 +70,33 @@ object SkipDecision {
                 hasValidRange(segment) &&
                 (segment.endMs - segment.startMs) >= minDurationMs &&
                 position >= segment.startMs - LOOKAHEAD_MS &&
+                position < segment.endMs
+        }
+    }
+
+    /**
+     * 找手动 seek 落点对应的可跳过片段（用于「手动拉回后不重复跳过」）。
+     *
+     * 区间为 `[startMs - leadInMs, endMs)`：落点在片段内、或片段开始前一小段，
+     * 都算落入该片段。与 [findActiveSkipSegment] 的区别是起点前放宽量更大，
+     * 且不受 [LOOKAHEAD_MS] 限制。
+     */
+    fun findSkipSegmentForManualSeek(
+        positionMs: Long,
+        segments: List<SponsorSegment>,
+        durationMs: Long = Long.MAX_VALUE,
+        leadInMs: Long = MANUAL_SEEK_LEAD_IN_MS,
+    ): SponsorSegment? {
+        val position = if (durationMs <= 0L) {
+            positionMs.coerceAtLeast(0L)
+        } else {
+            positionMs.coerceIn(0L, durationMs)
+        }
+        return segments.firstOrNull { segment ->
+            segment.actionType == "skip" &&
+                segment.category != highlightCategory &&
+                hasValidRange(segment) &&
+                position >= segment.startMs - leadInMs &&
                 position < segment.endMs
         }
     }

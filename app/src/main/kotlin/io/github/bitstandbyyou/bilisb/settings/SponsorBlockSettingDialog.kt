@@ -37,8 +37,17 @@ object SponsorBlockSettingDialog {
     private var currentDialog: AlertDialog? = null
 
     fun show(activity: Activity, onDismiss: (() -> Unit)? = null) {
+        android.util.Log.i(
+            "BiliSB",
+            "[probe] mineDialogShow: activity=${activity.javaClass.name} " +
+                "finishing=${activity.isFinishing} destroyed=${activity.isDestroyed} " +
+                "alreadyShowing=${currentDialog?.isShowing}",
+        )
         // Activity 已结束/正在结束时不能再 show()，否则会 WindowManager$BadTokenException
-        if (activity.isFinishing || activity.isDestroyed) return
+        if (activity.isFinishing || activity.isDestroyed) {
+            android.util.Log.w("BiliSB", "[probe] mineDialogSkip: activity finishing/destroyed")
+            return
+        }
         // 上一个弹窗的挂靠 Activity 已销毁(没有 dismiss 回调):清掉静态引用并释放 writer,
         // 否则这里会永远命中「已在显示」而拒绝打开,还泄漏死 Activity。
         // writer 一并重建:复用 stale writer 会跳过 hydrate,期间模块端改过的设置会以旧值展示。
@@ -49,7 +58,10 @@ object SponsorBlockSettingDialog {
             writer = null
         }
         // 已经有一个弹窗在显示时不叠加（宿主「我的」页入口可能被连点）
-        if (currentDialog?.isShowing == true) return
+        if (currentDialog?.isShowing == true) {
+            android.util.Log.w("BiliSB", "[probe] mineDialogSkip: already showing")
+            return
+        }
         val activeWriter = writer ?: SettingsWriter(activity).also { writer = it }
 
         val root = SettingsScreenBuilder.buildSettingsPage(activity, activeWriter.sharedPreferences)
@@ -70,6 +82,16 @@ object SponsorBlockSettingDialog {
         currentDialog = dialog
         currentActivity = activity
         applyRoundedWindow(dialog)
-        dialog.show()
+        try {
+            dialog.show()
+            android.util.Log.i("BiliSB", "[probe] mineDialogShown: ok")
+        } catch (t: Throwable) {
+            currentDialog = null
+            currentActivity = null
+            writer?.close()
+            writer = null
+            android.util.Log.e("BiliSB", "[probe] mineDialogFailed", t)
+            throw t
+        }
     }
 }

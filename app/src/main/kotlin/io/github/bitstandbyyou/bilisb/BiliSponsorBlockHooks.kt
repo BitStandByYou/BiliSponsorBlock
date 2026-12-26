@@ -17,6 +17,7 @@ import io.github.bitstandbyyou.bilisb.host.ResolvedTargets
 import io.github.bitstandbyyou.bilisb.player.PlayerBridge
 import io.github.bitstandbyyou.bilisb.player.PlayerHandle
 import io.github.bitstandbyyou.bilisb.player.PlayerProgressObserverBridge
+import io.github.bitstandbyyou.bilisb.player.PlayerSeekObserverBridge
 import io.github.bitstandbyyou.bilisb.player.VideoDirectorListener
 import io.github.bitstandbyyou.bilisb.sponsor.SponsorBlockController
 import io.github.bitstandbyyou.bilisb.ui.ProgressMarkerPainter
@@ -446,8 +447,9 @@ object BiliSponsorBlockHooks {
     /** 真正的清理：只应由 [scheduleDeferredTeardown] 的延迟任务调用。 */
     private fun performTeardown(module: XposedModule, host: Any, contextHash: Int) {
         pendingBindRef.set(null)
-        // core 上的进度观察者必须摘掉:否则旧播放器的 PlayerTimer 仍会因为它继续跑
+        // core 上的进度/seek 观察者必须摘掉:否则旧播放器的 PlayerTimer 仍会因为它继续跑
         PlayerProgressObserverBridge.unregister(module, contextHash)
+        PlayerSeekObserverBridge.unregister(module, contextHash)
         VideoDirectorListener.unregister(host)
         // 必须走按 hash 的清理:此间宿主 widget 多半已 detach,反射取 Context 会失败,
         // onPlayerDestroyed(host) 会把 Int 当 host 用(hash=0 → 状态不清理/静音不解除)。
@@ -541,6 +543,9 @@ object BiliSponsorBlockHooks {
         // 补绑的 core 可能是新实例,进度观察者要跟着换
         PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
             onCoreProgress(module, hash, positionMs, durationMs)
+        }
+        PlayerSeekObserverBridge.register(module, contextHash, core) { hash, positionMs ->
+            onUserSeek(module, hash, positionMs)
         }
         VideoDirectorListener.noteContextHash(contextHash)
         // 光有 handle 不够:state 只能由 onVideoIds 创建。玩家重建后 Context 实例换了
@@ -637,6 +642,11 @@ object BiliSponsorBlockHooks {
         // 只挂控件回调会导致「点了播放器让控件显示出来才跳过」。core 这条链路与控件可见性无关。
         PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
             onCoreProgress(module, hash, positionMs, durationMs)
+        }
+        // 用户手动拖动进度条：核心的 seek 观察者在松手时同步回调落点，
+        // 模块自己的自动跳过会被 PlayerActions.isSelfSeek() 过滤掉。
+        PlayerSeekObserverBridge.register(module, contextHash, core) { hash, positionMs ->
+            onUserSeek(module, hash, positionMs)
         }
 
         // 探针：从 widget 上尝试获取 director 服务。
@@ -836,6 +846,17 @@ object BiliSponsorBlockHooks {
         sponsorBlockController?.onProgress(contextHash, positionMs, durationMs)
     }
 
+    /**
+     * core 的 seek 观察者回调（[PlayerSeekObserverBridge] 注册的代理）。
+     *
+     * 只收用户侧 seek：模块自己的自动跳过在桥里已按 PlayerActions.isSelfSeek() 过滤。
+     */
+    private fun onUserSeek(module: XposedModule, contextHash: Int, positionMs: Long) {
+        if (positionMs < 0) return
+        cancelDeferredTeardown(module, contextHash)
+        sponsorBlockController?.onUserSeek(contextHash, positionMs)
+    }
+
     // 防止 setText 递归的标志
     private val isAdjusting = ThreadLocal.withInitial { false }
 
@@ -965,7 +986,7 @@ object BiliSponsorBlockHooks {
                 val canvas = chain.getArgs().getOrNull(0) as? Canvas ?: return@hookAfter
 
                 val contextHash = contextHash(target)
-                val markers = sponsorBlockController?.progressMarkers(contextHash) ?: return@hookAfter
+                val markers = sponsorBlockController?.progressMarkersLoose(contextHash) ?: return@hookAfter
                 val (durationMs, segments) = markers
                 if (segments.isEmpty()) {
                     return@hookAfter
@@ -1051,9 +1072,23 @@ object BiliSponsorBlockHooks {
 
         is android.widget.ProgressBar -> {
             val drawableBounds = runCatching { target.progressDrawable?.bounds }.getOrNull()
-            if (drawableBounds != null && !drawableBounds.isEmpty) {
-                Rect(drawableBounds)
-                    .also { it.offset(target.paddingLeft, target.paddingTop) } to "progressDrawable+pad"
+            val contentHeight = target.height - target.paddingTop - target.paddingBottom
+            if (drawableBounds != null && !drawableBounds.isEmpty && contentHeight > 0) {
+                // 用「内容盒 + 轨道高度」重建矩形，而不是直接给 bounds 加 padding：
+                //   - 9.12/9.14 的 seek.v3.g/f：bounds=(0,0,w-padL-padR,h-padT-padB)（内容盒语义）；
+                //   - 9.24.0 的 kz22（`ni22.h` 里 super.setBounds(0, top, right, bottom)）：
+                //     bounds 已经是 View 本地坐标，top 已含 paddingTop。
+                // 两者 left/right 都是 0..w-padL-padR，只看 bounds 分不开，所以统一按
+                // 「轨道高度取自 bounds.height()、位置居中于内容盒」来算，对两种语义都成立。
+                val trackHeight = drawableBounds.height().coerceIn(1, contentHeight)
+                // 9.24.0 的轨道只有 ~2px（ni22 里 `i ± toPx(1)`），直接按轨道高画标记等于看不见；
+                // 给一个 3dp 的最小可见高度（仍居中于轨道），不改动 9.12/9.14 的既有结果：
+                // 那两版的 bounds 就是整个内容盒，trackHeight 已经远大于 3dp。
+                val minVisible = (3 * target.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+                val markerHeight = maxOf(trackHeight, minVisible).coerceAtMost(contentHeight)
+                val top = target.paddingTop + (contentHeight - markerHeight) / 2
+                Rect(target.paddingLeft, top, target.width - target.paddingRight, top + markerHeight) to
+                    "content-box(trackH=$trackHeight,markerH=$markerHeight)"
             } else {
                 centeredBand(target)?.let { it to "view-band" }
             }

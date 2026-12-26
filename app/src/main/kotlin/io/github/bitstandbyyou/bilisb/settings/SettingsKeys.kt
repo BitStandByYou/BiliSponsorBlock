@@ -61,6 +61,12 @@ object SettingsKeys {
     /** 首页推荐隐藏整段推广卡片；播放页更多视频仅隐藏整段广告卡片。 */
     const val HIDE_FULL_VIDEO_LABEL_CARDS = "hide_full_video_label_cards"
 
+    /**
+     * 手动拉回后不重复跳过：自动跳过某片段后，用户手动把进度条拉回该片段（或片段开始前一点），
+     * 本次进入该片段不再自动跳过；关掉则恢复旧行为（拉回后会再次被跳走）。
+     */
+    const val SUPPRESS_SKIP_AFTER_MANUAL_SEEK = "suppress_skip_after_manual_seek"
+
     /** 类别 key → SponsorBlock category 字符串 */
     val CATEGORY_MAP = mapOf(
         CAT_SPONSOR to "sponsor",

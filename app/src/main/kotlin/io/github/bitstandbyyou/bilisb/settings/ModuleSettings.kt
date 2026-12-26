@@ -144,6 +144,8 @@ data class SettingsSnapshot(
     val showSkipStats: Boolean,
     /** 首页推荐隐藏整段推广卡片；播放页更多视频仅隐藏整段广告卡片。 */
     val hideFullVideoLabelCards: Boolean,
+    /** 手动拉回后不重复跳过（默认开启）。 */
+    val suppressSkipAfterManualSeek: Boolean,
 ) {
     companion object {
         val DEFAULT = SettingsCodec.defaultSnapshot()

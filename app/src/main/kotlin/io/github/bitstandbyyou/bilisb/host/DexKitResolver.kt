@@ -127,7 +127,7 @@ object DexKitResolver {
      */
     fun resolve(module: XposedModule, apkPath: String, classLoader: ClassLoader) {
         val needSeek = !candidatesAllPresent(classLoader, HostTargets.SEEK_TRACK_CLASSES)
-        val needMine = !candidatesAllPresent(classLoader, HostTargets.MINE_ADAPTER_CLASSES)
+        val needMine = !mineAdapterCandidatePresent(classLoader)
         val needRelatedAvCard = !relatedAvCardBindCandidatePresent(classLoader)
         val needAuthorVideoCard = !authorVideoCardBindCandidatePresent(classLoader)
         val needDynamicVideoCard = !dynamicVideoCardBindCandidatePresent(classLoader)
@@ -389,6 +389,25 @@ object DexKitResolver {
         if (candidates.isEmpty()) return false
         return candidates.all { runCatching { Class.forName(it, false, classLoader) }.getOrNull() != null }
     }
+
+    /**
+     * 「我的」页 adapter 候选是否**真的可用**。
+     *
+     * 只看类是否存在会踩 9.24.0 的坑：`tv.danmaku.bili.ui.main2.mine.d` 仍存在，但已经
+     * 不是 adapter（被复用成合成 lambda，`extends Object`，只有 `invoke`）。那样
+     * `needMine` 会被误判成 false、DexKit 查询被跳过，候选里第一个元素就成了错误类。
+     * 所以这里要求：候选类能加载、是 `RecyclerView.Adapter` 的子类、且声明了 `List` 字段。
+     */
+    private fun mineAdapterCandidatePresent(classLoader: ClassLoader): Boolean =
+        HostTargets.MINE_ADAPTER_CLASSES.any { name ->
+            val clazz = runCatching { Class.forName(name, false, classLoader) }.getOrNull()
+                ?: return@any false
+            val isAdapter = runCatching {
+                Class.forName("androidx.recyclerview.widget.RecyclerView\$Adapter", false, classLoader)
+                    .isAssignableFrom(clazz)
+            }.getOrDefault(false)
+            isAdapter && clazz.declaredFields.any { java.util.List::class.java.isAssignableFrom(it.type) }
+        }
 
     private fun relatedAvCardBindCandidatePresent(classLoader: ClassLoader): Boolean {
         val clazz = runCatching {

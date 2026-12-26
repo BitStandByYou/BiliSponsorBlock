@@ -44,25 +44,55 @@ object MineMenuInjector {
     private val boundCells: MutableMap<View, Boolean> =
         java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, Boolean>())
 
+    /** 我们自己装上去的监听器，用于和宿主后来覆盖的监听器做身份比对。 */
+    private val ourListeners: MutableMap<View, View.OnClickListener> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, View.OnClickListener>())
+
+    /** 已挂过点击兜底的 holder 类（9.24 是 `h9f`）。 */
+    private val rowClickHooked: MutableSet<String> =
+        java.util.Collections.synchronizedSet(java.util.HashSet<String>())
+
     private fun attachClickListener(module: XposedModule, holder: Any, position: Int, adapter: Any) {
         val data = findListFieldByContent(adapter, HostTargets.MENU_GROUP_CLASS) ?: return
         if (data.isEmpty()) return
 
         val itemView = holderItemView(holder) ?: return
+
+        // 9.24.0 路径：分组行里的内层菜单列表有自己的 adapter（`pix0`），
+        // 由它按「本次绑定的 item.uri」精确决定绑谁——行 cell 会跨行复用，
+        // 文本匹配会把「设置」行也绑上我们的点击。
+        if (hookInnerRowAdapters(module, itemView)) return
+
         if (tryBindOurRow(module, itemView, position)) {
             directBindSucceeded = true
             return
         }
         boundCells.remove(itemView)
-        // 组 holder 绑定时内部 RecyclerView 往往还没 layout,延后扫子项标题。
+        // 内层列表可能还没 inflate：延后重试挂 adapter hook，再退回文本匹配兜底。
         val delays = longArrayOf(0L, 120L, 360L, 800L)
         delays.forEach { delay ->
             itemView.postDelayed({
+                if (hookInnerRowAdapters(module, itemView)) {
+                    directBindSucceeded = true
+                    return@postDelayed
+                }
                 if (tryBindOurRow(module, itemView, position)) {
                     directBindSucceeded = true
                 }
             }, delay)
         }
+    }
+
+    /**
+     * 给分组行里的每个内层 RecyclerView 的 adapter 挂钩。
+     * @return 是否至少挂上了一个（挂上就说明走精确路径，不再做文本匹配绑定）。
+     */
+    private fun hookInnerRowAdapters(module: XposedModule, root: View): Boolean {
+        var hookedAny = false
+        collectRecyclerViews(root).forEach { rv ->
+            if (hookInnerRowAdapter(module, rv)) hookedAny = true
+        }
+        return hookedAny
     }
 
     private fun tryBindOurRow(module: XposedModule, root: View, position: Int): Boolean {
@@ -150,29 +180,275 @@ object MineMenuInjector {
     }
 
     private fun showSettings(module: XposedModule, view: View) {
-        val activity = PlayerBridge.activity(view)
-        if (activity != null) {
+        module.info("[probe] mineRowClicked view=${view.javaClass.name} ctx=${view.context.javaClass.name}")
+        try {
+            val activity = PlayerBridge.activity(view)
+            if (activity == null) {
+                module.warn(
+                    "[probe] mineDialogNoActivity: context=${view.context.javaClass.name} " +
+                        "activity=${PlayerBridge.activity(view)?.javaClass?.name}",
+                )
+                return
+            }
             SponsorBlockSettingDialog.show(activity)
             module.info("Showing 空降助手 settings dialog (direct bind)")
-        } else {
-            module.warn("Context is not Activity: ${view.context.javaClass.name}")
-        }
-    }
-
-    private fun bindTree(view: View, listener: View.OnClickListener) {
-        view.isClickable = true
-        view.setOnClickListener(listener)
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) bindTree(view.getChildAt(i), listener)
+        } catch (t: Throwable) {
+            // 绝不能静默吞:点击后没反应/闪退都要能从 logcat 里看到完整堆栈
+            module.warn(
+                "[probe] mineDialogFailed: ${t.javaClass.name}: ${t.message}\n" +
+                    android.util.Log.getStackTraceString(t),
+                t,
+            )
         }
     }
 
     private fun bindSelfClick(module: XposedModule, root: View) {
         val title = findTitleView(root) ?: return
         val cell = cellOfTitle(title)
-        if (boundCells.putIfAbsent(cell, true) != null) return
+        bindOurCell(module, cell)
+    }
+
+    /**
+     * 给「我们自己的那一行」绑点击。
+     *
+     * 只绑行容器（itemView）本身，不递归绑子 View：9.24.0 的行 holder 会在复用池里
+     * 被别的行拿去用，递归绑过的子 View 会保留我们的监听器，点到「设置」也会弹出我们的
+     * 弹窗。子 View 默认不可点，点标题仍会冒泡到行容器。
+     */
+    private fun bindOurCell(module: XposedModule, cell: View) {
         val listener = View.OnClickListener { showSettings(module, it) }
-        bindTree(cell, listener)
+        cell.isClickable = true
+        cell.setOnClickListener(listener)
+        ourListeners[cell] = listener
+        // 宿主在 holder 构造期才 setOnClickListener；这里绑完再 post 到下一帧复核一次，
+        // 防止宿主在 bind 之后又把自己的监听装回去（那样点击就完全没反应）。
+        cell.post {
+            // 反射读不到（hidden API 限制）时不乱动，避免每帧重复绑。
+            val current = currentClickListener(cell).getOrNull() ?: return@post
+            if (current !== ourListeners[cell]) {
+                module.info(
+                    "[probe] mineRowRebind: listener replaced by host, re-binding cell=${cell.javaClass.name}",
+                )
+                bindOurCell(module, cell)
+            }
+        }
+    }
+
+    /** 读 View 当前安装的 OnClickListener（View 没有公开 getter，走 mListenerInfo）。 */
+    private fun currentClickListener(view: View): Result<View.OnClickListener?> = runCatching {
+        val infoField = android.view.View::class.java.getDeclaredField("mListenerInfo")
+            .apply { isAccessible = true }
+        val info = infoField.get(view) ?: return@runCatching null
+        val listenerField = info.javaClass.getDeclaredField("mOnClickListener")
+            .apply { isAccessible = true }
+        listenerField.get(info) as? View.OnClickListener
+    }
+
+    /**
+     * 行 holder 上的菜单项对象（9.24.0 是 `h9f.a`，类型 `MenuGroup$Item`）。
+     * 拿不到就返回 null，调用方保持宿主原有行为。
+     */
+    private fun holderItemOf(holder: Any): Any? {
+        // 注意：item 字段（`a`）声明在父类 `h9f` 上，行 holder 是 `qix0/tix0/six0/rix0`。
+        // 只看 holder.javaClass.declaredFields 会永远找不到 → uri 匹配恒为 null →
+        // 入口能显示（注入成功）但点击从来没绑上。必须沿父类链找。
+        var clazz: Class<*>? = holder.javaClass
+        while (clazz != null && clazz != Any::class.java) {
+            for (field in clazz.declaredFields) {
+                if (field.type.name != HostTargets.MENU_ITEM_CLASS) continue
+                field.isAccessible = true
+                return runCatching { field.get(holder) }.getOrNull()
+            }
+            clazz = clazz.superclass
+        }
+        return null
+    }
+
+    private fun titleOf(item: Any): String? = runCatching {
+        item.javaClass.getDeclaredField("title").apply { isAccessible = true }.get(item) as? String
+    }.getOrNull()
+
+    private fun uriOf(item: Any): String? = runCatching {
+        item.javaClass.getDeclaredField("uri").apply { isAccessible = true }.get(item) as? String
+    }.getOrNull()
+
+    /**
+     * 把行容器的点击还给宿主（`h9f` 自己实现了 `View.OnClickListener`）。
+     * 9.24.0 的 RecyclerView 会把我们那一行的 cell 复用给「设置」等其它行，
+     * 不还原的话点别的行也会弹我们的设置窗。
+     */
+    private fun restoreHostClick(holder: Any, cell: View) {
+        val hostListener = holder as? View.OnClickListener
+        ourListeners.remove(cell)
+        if (hostListener != null) cell.setOnClickListener(hostListener) else cell.setOnClickListener(null)
+    }
+
+    /**
+     * 给「我的」页内层菜单 RecyclerView 的 adapter 挂钩，按绑定的 item 决定是否绑我们的点击。
+     *
+     * 9.24.0 的 adapter 是 `tv.danmaku.bili.ui.main2.mine.b`（外层分组列表），
+     * 每个分组行里还有一层 `pix0`（子项列表）。子项行的 cell 会跨行复用，
+     * 所以必须按「本次绑定的 item.uri」判断，而不能只看文本内容。
+     * 同一个 adapter 类只挂一次。
+     */
+    private val innerAdapterHooked: MutableSet<String> =
+        java.util.Collections.synchronizedSet(java.util.HashSet<String>())
+
+    private fun hookInnerRowAdapter(module: XposedModule, rv: Any): Boolean {
+        val adapter = runCatching {
+            rv.javaClass.getMethod("getAdapter").invoke(rv)
+        }.getOrNull() ?: return false
+        val clazz = adapter.javaClass
+        if (innerAdapterHooked.add(clazz.name)) {
+            val onBind = clazz.declaredMethods.firstOrNull { method ->
+                method.name == "onBindViewHolder" &&
+                    method.parameterTypes.size == 2 &&
+                    method.parameterTypes[1] == Int::class.javaPrimitiveType
+            }?.apply { isAccessible = true } ?: run {
+                HookProbe.miss(module, "mineRowBind", "${clazz.name}#onBindViewHolder not found")
+                // 没挂上就从"已挂"表里撤掉，否则下次会误报成功、跳过文本匹配兜底
+                innerAdapterHooked.remove(clazz.name)
+                return false
+            }
+
+            runCatching {
+                module.hook(onBind)
+                    .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        runCatching {
+                            val holder = chain.args[0]
+                            val position = chain.args.getOrNull(1) as? Int ?: -1
+                            applyRowBinding(module, holder, clazz.name, position)
+                        }
+                        result
+                    }
+                HookProbe.ok(module, "mineRowBind", "${clazz.name}#onBindViewHolder")
+                module.info("Hooked inner mine row adapter ${clazz.name}")
+            }.onFailure { throwable ->
+                innerAdapterHooked.remove(clazz.name)
+                module.warn("Failed to hook inner mine adapter: ${throwable.message}")
+                return false
+            }
+        }
+
+        // 关键：adapter hook 是「迟到的」——内层列表在我们挂 hook 之前可能已经完成首轮 bind
+        // （甚至整屏都 bind 完了），之后不再 rebind，我们的 after 回调就不会来。
+        // 所以挂完立刻把当前已挂在 RecyclerView 上的行扫一遍，补绑一次。
+        applyExistingRows(module, rv, clazz.name)
+        return innerAdapterHooked.contains(clazz.name)
+    }
+
+    /** 对 RecyclerView 当前已经 layout 出来的子行逐个执行绑定逻辑。 */
+    private fun applyExistingRows(module: XposedModule, rv: Any, rowClassName: String) {
+        val view = rv as? View ?: return
+        if (view !is ViewGroup) return
+        val getHolder = runCatching {
+            rv.javaClass.getMethod("getChildViewHolder", View::class.java)
+        }.getOrNull() ?: return
+        for (i in 0 until view.childCount) {
+            val child = view.getChildAt(i)
+            val holder = runCatching { getHolder.invoke(rv, child) }.getOrNull() ?: continue
+            val position = runCatching {
+                rv.javaClass.getMethod("getChildAdapterPosition", View::class.java).invoke(rv, child) as? Int
+            }.getOrNull() ?: -1
+            applyRowBinding(module, holder, rowClassName, position, "existing")
+        }
+    }
+
+    /**
+     * 给行 holder 的 `onClick(View)` 挂兜底：命中我们的 uri 就打开设置弹窗。
+     *
+     * 宿主 `h9f` 在构造期把自己设为 OnClickListener，点击时走 `p8u0.c(item)`，
+     * 对 `bilisb://settings` 什么也不做（所以「点了没反应」）。这里直接在它的
+     * onClick 上补一次拦截，即使我们的 OnClickListener 因复用/覆盖没生效也能打开。
+     */
+    private fun hookRowClick(module: XposedModule, holder: Any) {
+        // 取整条继承链上**最顶层**声明 onClick(View) 的类（9.24 是 `h9f`）：
+        // 子类（tix0/six0）只做 super.onClick 调用，挂顶层可避免一次点击触发多次。
+        val declaring = runCatching {
+            var top: Class<*>? = holder.javaClass.getMethod("onClick", View::class.java).declaringClass
+            while (top?.superclass != null && top.superclass != Any::class.java) {
+                val superHas = runCatching {
+                    top.superclass.getDeclaredMethod("onClick", View::class.java)
+                }.getOrNull() != null
+                if (!superHas) break
+                top = top.superclass
+            }
+            top
+        }.getOrNull() ?: return
+        if (!rowClickHooked.add(declaring.name)) return
+        val method = runCatching {
+            declaring.getDeclaredMethod("onClick", View::class.java).apply { isAccessible = true }
+        }.getOrNull() ?: run {
+            rowClickHooked.remove(declaring.name)
+            return
+        }
+        runCatching {
+            module.hook(method)
+                .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    runCatching {
+                        val clicked = chain.getThisObject() ?: return@runCatching
+                        val item = holderItemOf(clicked) ?: return@runCatching
+                        if (uriOf(item) == SETTING_URI) {
+                            val view = chain.args.getOrNull(0) as? View ?: return@runCatching
+                            HookProbe.first(module, "mineRowClickFallback", 5) {
+                                "via=${declaring.name}.onClick uri=${uriOf(item)}"
+                            }
+                            showSettings(module, view)
+                        }
+                    }
+                    result
+                }
+            HookProbe.ok(module, "mineRowClickHook", "${declaring.name}#onClick")
+            module.info("Hooked row onClick fallback ${declaring.name}")
+        }.onFailure { throwable ->
+            rowClickHooked.remove(declaring.name)
+            module.warn("Failed to hook row onClick: ${throwable.message}")
+        }
+    }
+
+    /**
+     * 一次绑定的统一处理：命中我们的 uri 就绑自己的点击，否则把点击还给宿主。
+     * 并打印 uri / title / position，便于回传日志确认注入项的真实字段值。
+     */
+    private fun applyRowBinding(
+        module: XposedModule,
+        holder: Any,
+        rowClassName: String,
+        position: Int,
+        source: String = "bind",
+    ) {
+        val cell = holderItemView(holder) ?: run {
+            HookProbe.first(module, "mineRowNoCell", 3) { "row=$rowClassName" }
+            return
+        }
+        val item = holderItemOf(holder)
+        val uri = item?.let { uriOf(it) }
+        val title = item?.let { titleOf(it) }
+        HookProbe.first(module, "mineRowSeen", 40) {
+            "row=$rowClassName pos=$position src=$source item=${item != null} " +
+                "uri=$uri title=$title holder=${holder.javaClass.name}"
+        }
+        // 兜底：即使点击监听没绑上（被宿主覆盖 / 子 View 拦截），宿主自己处理点击时
+        // 也会走 holder 的 onClick(View)；在那里再拦一次 uri，确保点击一定打开设置。
+        hookRowClick(module, holder)
+
+        if (uri == SETTING_URI || (uri == null && findTitleView(cell) != null)) {
+            bindOurCell(module, cell)
+            HookProbe.first(module, "mineRowBound", 8) {
+                "row=$rowClassName pos=$position src=$source uri=$uri title=$title " +
+                    "match=${if (uri == SETTING_URI) "uri" else "title-fallback"} cell=${cell.javaClass.name}"
+            }
+        } else {
+            // 非我们的行：把监听还原成宿主自己的（holder 实现了 OnClickListener），
+            // 否则 cell 复用后点「设置」也会弹我们的弹窗。
+            restoreHostClick(holder, cell)
+        }
     }
 
     fun install(module: XposedModule, classLoader: ClassLoader) {
@@ -387,6 +663,10 @@ object MineMenuInjector {
             setField(item, "needLogin", 0)
             setField(item, "redDot", 0)
             setField(item, "localShow", true)
+            // 9.24.0 的组 holder（rlo1.p0）过滤子项的条件是
+            // `item.localShow && (!this.x || item.visible == 1)`，uploader 组（x=true）还要求
+            // visible == 1。只设 localShow 时，注入项在那种分组里会被整条过滤掉。
+            setField(item, "visible", 1)
 
             item
         } catch (e: Throwable) {

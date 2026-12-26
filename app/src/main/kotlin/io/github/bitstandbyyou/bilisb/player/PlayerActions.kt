@@ -11,7 +11,27 @@ import io.github.libxposed.api.XposedModule
  * core 方法通过 [HostTargets] 中的候选名解析；优先使用平滑 seek，找不到时回退到普通 seek。
  */
 object PlayerActions {
+    /**
+     * 当前线程正在执行模块自己发起的 seek（自动跳过）。
+     *
+     * 宿主的 `PlayerSeekObserver#onSeekStart` 是同步回调，靠这个标记把模块的 seek
+     * 与用户手动拖动区分开 —— 否则每次自动跳过都会被当成「手动 seek」，
+     * 进而误触发「手动拉回后不重复跳过」的抑制。
+     */
+    private val selfSeek = ThreadLocal.withInitial { false }
+
+    fun isSelfSeek(): Boolean = selfSeek.get()
+
     fun seekTo(module: XposedModule, core: Any, positionMs: Long): Boolean {
+        selfSeek.set(true)
+        try {
+            return seekInternal(module, core, positionMs)
+        } finally {
+            selfSeek.set(false)
+        }
+    }
+
+    private fun seekInternal(module: XposedModule, core: Any, positionMs: Long): Boolean {
         val smoothMethod = HookResolve.forTarget(
             core,
             HostTargets.SEEK_SMOOTH_METHODS,

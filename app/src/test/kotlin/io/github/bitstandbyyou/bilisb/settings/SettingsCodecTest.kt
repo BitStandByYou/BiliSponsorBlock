@@ -168,6 +168,7 @@ class SettingsCodecTest {
             add(SettingsKeys.SHOW_TIME_DEDUCTION)
             add(SettingsKeys.SHOW_SKIP_STATS)
             add(SettingsKeys.HIDE_FULL_VIDEO_LABEL_CARDS)
+            add(SettingsKeys.SUPPRESS_SKIP_AFTER_MANUAL_SEEK)
         }
         assertEquals(expected, keys)
     }
@@ -219,6 +220,7 @@ class SettingsCodecTest {
         showTimeDeduction = false,
         showSkipStats = false,
         hideFullVideoLabelCards = false,
+        suppressSkipAfterManualSeek = false,
     )
 
     /** Bundle 在纯 JVM 单测里是否真的可用（Robolectric / 完整 android.jar 时才为 true）。 */
