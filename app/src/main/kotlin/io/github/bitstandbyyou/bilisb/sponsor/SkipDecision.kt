@@ -7,6 +7,9 @@ object SkipDecision {
     // 对应 APK 命中检测的提前量:进度回调到片段起点前一小段就触发,避免漏跳。
     private const val LOOKAHEAD_MS = 250L
 
+    // 用户拖到片段开始前一点也是想看完这段，手动 seek 的命中窗口比正常播放更宽。
+    const val MANUAL_SEEK_LEAD_IN_MS = 3_000L
+
     // 对应 APK `an.d()` = highlight/poi 分类,只标记不自动跳过。
     private val highlightCategory = SponsorCategories.POI_HIGHLIGHT
 
@@ -61,6 +64,26 @@ object SkipDecision {
                 hasValidRange(segment) &&
                 (segment.endMs - segment.startMs) >= minDurationMs &&
                 position >= segment.startMs - LOOKAHEAD_MS &&
+                position < segment.endMs
+        }
+    }
+
+    fun findSkipSegmentForManualSeek(
+        positionMs: Long,
+        segments: List<SponsorSegment>,
+        durationMs: Long = Long.MAX_VALUE,
+        leadInMs: Long = MANUAL_SEEK_LEAD_IN_MS,
+    ): SponsorSegment? {
+        val position = if (durationMs <= 0L) {
+            positionMs.coerceAtLeast(0L)
+        } else {
+            positionMs.coerceIn(0L, durationMs)
+        }
+        return segments.firstOrNull { segment ->
+            segment.actionType == "skip" &&
+                segment.category != highlightCategory &&
+                hasValidRange(segment) &&
+                position >= segment.startMs - leadInMs &&
                 position < segment.endMs
         }
     }

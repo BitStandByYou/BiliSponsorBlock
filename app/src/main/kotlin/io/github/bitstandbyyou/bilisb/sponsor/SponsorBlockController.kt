@@ -1,5 +1,6 @@
 package io.github.bitstandbyyou.bilisb.sponsor
 
+import android.os.SystemClock
 import io.github.bitstandbyyou.bilisb.model.SponsorBlockQuery
 import io.github.bitstandbyyou.bilisb.model.SponsorBlockConfig
 import io.github.bitstandbyyou.bilisb.model.SponsorSegment
@@ -8,6 +9,7 @@ import io.github.bitstandbyyou.bilisb.player.PlayerActions
 import io.github.bitstandbyyou.bilisb.player.AudioMuteController
 import io.github.bitstandbyyou.bilisb.player.PlayerBridge
 import io.github.bitstandbyyou.bilisb.player.PlayerHandle
+import io.github.bitstandbyyou.bilisb.player.PlayerSeekObserverBridge
 import io.github.bitstandbyyou.bilisb.player.PlayerState
 import io.github.bitstandbyyou.bilisb.settings.SettingsSnapshot
 import io.github.bitstandbyyou.bilisb.ui.PlayerToastBridge
@@ -19,6 +21,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 // Note: TTL=0 / 过期仍用 lastKnown 决策、unmute 必带 hash — 见 .agents/notes/implemented/bug-fix/2026-03-21-full-audit-fixes.md
 class SponsorBlockController(
@@ -47,14 +50,12 @@ class SponsorBlockController(
     private val latestContainerByContext = ConcurrentHashMap<Int, Any>()
     private val playerHandles = ConcurrentHashMap<Int, PlayerHandle>()
 
-    /**
-     * 已跳过片段,按 `bvid:cid` 分桶。
-     *
-     * 以前是一个全局 `Set<String>` 只增不减:会话内重看同一视频时 key 还在,
-     * 片段再也不会被跳过;集合还会随观看量单调增长。切集/换视频时(见 [resetContextPolicyState])
-     * 会删掉旧视频的桶,重新看同一视频时又是干净的。
-     */
-    private val skippedSegmentsByVideo = ConcurrentHashMap<String, MutableSet<String>>()
+    private val returnTracker = SkipReturnTracker()
+    private val lastPositionByContext = ConcurrentHashMap<Int, Long>()
+    // 兜底识别手动 seek 时靠它排除模块自己跳到 endMs 的跳变
+    private val lastAutoSkipTargetByContext = ConcurrentHashMap<Int, Long>()
+    // 两条识别路径可能对同一次 seek 各报一次
+    private val lastManualSeekByContext = ConcurrentHashMap<Int, Pair<Long, Long>>()
 
     // 手动模式下当前正在展示跳过按钮的片段 key,用于避免每个进度回调都重设按钮。
     private val manualButtonSegmentKeyByContext = ConcurrentHashMap<Int, String>()
@@ -117,17 +118,16 @@ class SponsorBlockController(
         )
         val previous = latestStateByContext[contextHash]
         latestStateByContext[contextHash] = state
+        lastPositionByContext.remove(contextHash)
+        lastAutoSkipTargetByContext.remove(contextHash)
         if (isVideoChanged(previous, state)) {
             val container = playerHandles[contextHash]?.container ?: latestContainerByContext[contextHash]
             if (container != null) {
                 resetContextPolicyState(contextHash, container)
             }
         } else {
-            // 重看/循环播放同一视频:onVideoIds 是「播放条目重新就绪」的信号,语义是
-            // 「重新开始播放」—— 同一视频从头看也应重新可跳,否则 skippedSegmentsByVideo
-            // 里的 key 会让整个片段在重看时永远不跳。清掉该视频的跳过记录。
-            val key = videoKey(state)
-            skippedSegmentsByVideo[key]?.clear()
+            // onVideoIds 表示播放条目重新就绪，同一视频重看/循环应重新可跳
+            returnTracker.clearVideo(videoKey(state))
         }
 
         val query = SponsorBlockQuery(state.bvid, state.cid)
@@ -176,6 +176,52 @@ class SponsorBlockController(
         return state.durationMs to segments
     }
 
+    fun onUserSeek(contextHash: Int, positionMs: Long) {
+        if (closed.get()) return
+        if (!settings.autoSkip || !settings.suppressSkipAfterManualSeek) return
+        val state = latestStateByContext[contextHash] ?: return
+        recordManualSeek(contextHash, state, positionMs)
+    }
+
+    private fun detectManualSeekJump(contextHash: Int, state: PlayerState, positionMs: Long) {
+        val previous = lastPositionByContext.put(contextHash, positionMs)
+        if (!settings.autoSkip || !settings.suppressSkipAfterManualSeek) return
+        if (previous == null) return
+        if (PlayerSeekObserverBridge.isRegistered(contextHash)) return
+        val delta = positionMs - previous
+        if (abs(delta) < MANUAL_SEEK_JUMP_MS) return
+        val autoTarget = lastAutoSkipTargetByContext[contextHash]
+        if (autoTarget != null && positionMs >= autoTarget - AUTO_SKIP_LANDING_TOLERANCE_MS) {
+            lastAutoSkipTargetByContext.remove(contextHash)
+            return
+        }
+        if (positionMs <= 0L) return
+        recordManualSeek(contextHash, state, positionMs)
+    }
+
+    private fun recordManualSeek(contextHash: Int, state: PlayerState, positionMs: Long) {
+        val nowMs = SystemClock.uptimeMillis()
+        val previousSeek = lastManualSeekByContext[contextHash]
+        if (previousSeek != null && previousSeek.first == positionMs &&
+            nowMs - previousSeek.second < MANUAL_SEEK_DEDUPE_MS
+        ) {
+            return
+        }
+        lastManualSeekByContext[contextHash] = positionMs to nowMs
+        val segments = stateSegments(contextHash, state).orEmpty()
+        val landed = SkipDecision.findSkipSegmentForManualSeek(
+            positionMs = positionMs,
+            segments = segments,
+            durationMs = if (state.durationMs > 0) state.durationMs else Long.MAX_VALUE,
+        )
+        returnTracker.onManualSeekLanded(videoKey(state), landed, nowMs)
+        module.info(
+            "manualSeekLanded video=${state.bvid} cid=${state.cid} position=$positionMs " +
+                "segment=${landed?.let { "${it.startMs}-${it.endMs}" } ?: "none"} " +
+                "previouslySkipped=${landed?.let { returnTracker.wasEverSkipped(videoKey(state), it) } ?: false}",
+        )
+    }
+
     fun onProgress(contextHash: Int, positionMs: Long, durationMs: Long) {
         if (closed.get()) return
         // 手动模式 / 静音模式也需要进度回调,所以这里不再因 autoSkip 关闭而早退,
@@ -185,9 +231,13 @@ class SponsorBlockController(
         }
 
         val state = latestStateByContext[contextHash] ?: return
-        // 回退超过阈值视为用户拖回/重看:清掉该视频已跳过集合,否则拖回片段前不会再跳。
-        if (state.currentPositionMs > 0 && positionMs + REWIND_RESET_MS < state.currentPositionMs) {
-            skippedSegmentsForVideo(videoKey(state)).clear()
+        detectManualSeekJump(contextHash, state, positionMs)
+        returnTracker.onProgress(videoKey(state), positionMs, SystemClock.uptimeMillis())
+        // 开关关闭时保留旧行为：回退超过阈值视为重看，清空本次播放的已跳过记账
+        if (!settings.suppressSkipAfterManualSeek &&
+            state.currentPositionMs > 0 && positionMs + REWIND_RESET_MS < state.currentPositionMs
+        ) {
+            returnTracker.clearSessionSkipped(videoKey(state))
         }
         // 进度文本 hook 的 duration 比 onStart 时刻更准(首帧已就绪),
         // 持续把非零 duration 与当前位置回填到 state,供进度条标记与回退检测使用。
@@ -274,21 +324,38 @@ class SponsorBlockController(
         if (segment == null) {
             return
         }
-        val skipKey = segmentKey(contextHash, segment)
-        val skipped = skippedSegmentsForVideo(videoKey(state))
-
-        // 立即自动跳过。
-        if (!skipped.add(skipKey)) {
+        val videoKey = videoKey(state)
+        if (settings.suppressSkipAfterManualSeek && returnTracker.isSuppressed(videoKey, segment)) {
+            if (returnTracker.markSuppressionLogged(videoKey, segment)) {
+                module.info(
+                    "segmentSkipSuppressed video=${state.bvid} cid=${state.cid} " +
+                        "segment=${segment.startMs}-${segment.endMs} category=${segment.category} " +
+                        "position=$positionMs previouslySkipped=" +
+                        "${returnTracker.wasEverSkipped(videoKey, segment)} reason=manualSeek",
+                )
+            }
+            return
+        }
+        val alreadySkipped = if (settings.suppressSkipAfterManualSeek) {
+            returnTracker.isSkippedThisEntry(videoKey, segment)
+        } else {
+            returnTracker.isSessionSkipped(videoKey, segment)
+        }
+        if (alreadySkipped) {
             return
         }
 
+        val previouslySkipped = returnTracker.wasEverSkipped(videoKey, segment)
+        // 先记自动跳过落点再 seek：兜底识别靠它区分自己跳的与用户手动拉回
+        lastAutoSkipTargetByContext[contextHash] = segment.endMs
         // APK behavior uses PlayerHookProvider.z(playerCore, endMs, true).
         // This is the direct Hook equivalent, with the handle coming from the
         // player container/context binding.
         if (!performSkipIfStillValid(contextHash, handle, segment, "auto", state)) {
-            skipped.remove(skipKey)
+            lastAutoSkipTargetByContext.remove(contextHash)
             return
         }
+        returnTracker.markAutoSkipped(videoKey, segment)
         // 统计开关关闭时不累计（面板/设置页的「跳过次数统计」）
         if (settings.showSkipStats) SkipStatsStore.record(segment.category, segment.endMs - segment.startMs)
         if (settings.showToast) {
@@ -298,9 +365,9 @@ class SponsorBlockController(
             PlayerToastBridge.showSkipToast(module, handle.container, message)
         }
         module.info(
-            "auto-skipped video=${state.bvid} cid=${state.cid} " +
-                "position=$positionMs duration=$durationMs " +
-                "segment=${segment.startMs}-${segment.endMs} category=${segment.category}",
+            "segmentSkipped video=${state.bvid} cid=${state.cid} " +
+                "segment=${segment.startMs}-${segment.endMs} category=${segment.category} " +
+                "position=$positionMs duration=$durationMs previouslySkipped=$previouslySkipped",
         )
     }
 
@@ -369,6 +436,9 @@ class SponsorBlockController(
         AudioMuteController.unmute(module, container, contextHash)
         ManualSkipButton.hide(module, container)
         manualButtonSegmentKeyByContext.remove(contextHash)
+        lastPositionByContext.remove(contextHash)
+        lastAutoSkipTargetByContext.remove(contextHash)
+        lastManualSeekByContext.remove(contextHash)
         removeOrphanSkippedBucket(contextHash)
     }
 
@@ -379,19 +449,12 @@ class SponsorBlockController(
      * 桶会被删掉;而多 context(小窗/多实例)播放同一视频时不会互相踩掉。
      */
     private fun removeOrphanSkippedBucket(contextHash: Int) {
-        val keys = skippedSegmentsByVideo.keys.toList()
-        for (key in keys) {
-            val stillUsed = latestStateByContext.any { (hash, other) ->
-                hash != contextHash && videoKey(other) == key
-            }
-            if (!stillUsed) {
-                skippedSegmentsByVideo.remove(key)
-            }
-        }
+        val keys = latestStateByContext
+            .filterKeys { it != contextHash }
+            .map { (_, state) -> videoKey(state) }
+            .toSet()
+        returnTracker.retainVideos(keys)
     }
-
-    private fun skippedSegmentsForVideo(key: String): MutableSet<String> =
-        skippedSegmentsByVideo.getOrPut(key) { ConcurrentHashMap.newKeySet() }
 
     /**
      * sanitize 结果缓存:键 videoKey,值 (源列表引用, 过滤后列表)。
@@ -521,6 +584,9 @@ class SponsorBlockController(
         latestContainerByContext.remove(contextHash)
         playerHandles.remove(contextHash)
         manualButtonSegmentKeyByContext.remove(contextHash)
+        lastPositionByContext.remove(contextHash)
+        lastAutoSkipTargetByContext.remove(contextHash)
+        lastManualSeekByContext.remove(contextHash)
         removeOrphanSkippedBucket(contextHash)
     }
 
@@ -537,9 +603,7 @@ class SponsorBlockController(
         playerHandles.putAll(previous.playerHandles)
         // 不迁移 manualButton key 表:旧 controller close() 时会隐藏按钮(模块级 UI,作用于容器本身),
         // 若迁移 key 表,同片段的下个进度回调会误判「按钮已在展示」而不再重设 —— 让下个 tick 自然重现即可。
-        for ((key, bucket) in previous.skippedSegmentsByVideo) {
-            skippedSegmentsByVideo.getOrPut(key) { ConcurrentHashMap.newKeySet() }.addAll(bucket)
-        }
+        returnTracker.adoptFrom(previous.returnTracker)
         // 片段缓存也一并继承:否则重建后 repository 缓存为空,当前视频的片段要等下一次
         // onVideoIds(同一视频内不会来)才重新拉取 —— 期间进度条标记/跳过全部消失。
         repository.transferCacheFrom(previous.repository)
@@ -577,7 +641,10 @@ class SponsorBlockController(
         latestStateByContext.clear()
         latestContainerByContext.clear()
         playerHandles.clear()
-        skippedSegmentsByVideo.clear()
+        returnTracker.clearAll()
+        lastPositionByContext.clear()
+        lastAutoSkipTargetByContext.clear()
+        lastManualSeekByContext.clear()
         sanitizedCache.clear()
         manualButtonSegmentKeyByContext.clear()
         executor.shutdownNow()
@@ -591,8 +658,17 @@ class SponsorBlockController(
         /** 片段健全性下限:短于 250ms 的片段不参与跳过/静音/标记。 */
         private const val MIN_SEGMENT_MS = 250L
 
-        /** 进度回退超过该阈值时清掉该视频已跳过集合,允许重新跳过。 */
-        private const val REWIND_RESET_MS = 2000L
+        /** 旧行为里回退超过它就算重看（开关关闭时沿用）。 */
+        private const val REWIND_RESET_MS = 2_000L
+
+        /** 正常播放每秒推进约 1 秒，一次跳变超过它才视为 seek。 */
+        private const val MANUAL_SEEK_JUMP_MS = 1_500L
+
+        /** 平滑 seek 落点存在误差，靠近 endMs 的落点仍视为模块自己跳的。 */
+        private const val AUTO_SKIP_LANDING_TOLERANCE_MS = 1_500L
+
+        /** 同一次手动 seek 被两条识别路径各报一次的去重窗口。 */
+        private const val MANUAL_SEEK_DEDUPE_MS = 800L
 
         /** sanitize 缓存条目软上限(键是 videoKey,正常一个会话远达不到)。 */
         private const val SANITIZED_CACHE_MAX = 64

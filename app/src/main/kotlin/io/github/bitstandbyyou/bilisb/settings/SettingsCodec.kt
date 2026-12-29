@@ -45,6 +45,7 @@ object SettingsCodec {
             put(SettingsKeys.SHOW_TIME_DEDUCTION, snapshot.showTimeDeduction)
             put(SettingsKeys.SHOW_SKIP_STATS, snapshot.showSkipStats)
             put(SettingsKeys.HIDE_FULL_VIDEO_LABEL_CARDS, snapshot.hideFullVideoLabelCards)
+            put(SettingsKeys.SUPPRESS_SKIP_AFTER_MANUAL_SEEK, snapshot.suppressSkipAfterManualSeek)
         }
     }
 
@@ -116,6 +117,7 @@ object SettingsCodec {
         showTimeDeduction = true,
         showSkipStats = true,
         hideFullVideoLabelCards = true,
+        suppressSkipAfterManualSeek = true,
     )
 
     /**
@@ -145,6 +147,8 @@ object SettingsCodec {
             showTimeDeduction = reader(SettingsKeys.SHOW_TIME_DEDUCTION, true),
             showSkipStats = reader(SettingsKeys.SHOW_SKIP_STATS, true),
             hideFullVideoLabelCards = reader(SettingsKeys.HIDE_FULL_VIDEO_LABEL_CARDS, true),
+            suppressSkipAfterManualSeek =
+                reader(SettingsKeys.SUPPRESS_SKIP_AFTER_MANUAL_SEEK, true),
         )
     }
 }

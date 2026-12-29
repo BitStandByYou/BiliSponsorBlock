@@ -138,6 +138,17 @@ object SettingsScreenBuilder {
             // 跳过方式(三选一)
             biliSection(this, activity, "跳过方式") {
                 addView(createSkipModeGroup(activity, prefs))
+                addView(biliDividerInner(activity))
+                addView(
+                    createCheckBox(
+                        activity,
+                        prefs,
+                        SettingsKeys.SUPPRESS_SKIP_AFTER_MANUAL_SEEK,
+                        "手动拉回后不重复跳过",
+                        "自动跳过某片段后，把进度条拉回该片段（或片段开始前一点）本次不再自动跳过",
+                        true,
+                    )
+                )
             }
 
             // 跳过类别

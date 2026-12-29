@@ -17,6 +17,7 @@ import io.github.bitstandbyyou.bilisb.host.ResolvedTargets
 import io.github.bitstandbyyou.bilisb.player.PlayerBridge
 import io.github.bitstandbyyou.bilisb.player.PlayerHandle
 import io.github.bitstandbyyou.bilisb.player.PlayerProgressObserverBridge
+import io.github.bitstandbyyou.bilisb.player.PlayerSeekObserverBridge
 import io.github.bitstandbyyou.bilisb.player.VideoDirectorListener
 import io.github.bitstandbyyou.bilisb.sponsor.SponsorBlockController
 import io.github.bitstandbyyou.bilisb.ui.ProgressMarkerPainter
@@ -448,6 +449,7 @@ object BiliSponsorBlockHooks {
         pendingBindRef.set(null)
         // core 上的进度观察者必须摘掉:否则旧播放器的 PlayerTimer 仍会因为它继续跑
         PlayerProgressObserverBridge.unregister(module, contextHash)
+        PlayerSeekObserverBridge.unregister(module, contextHash)
         VideoDirectorListener.unregister(host)
         // 必须走按 hash 的清理:此间宿主 widget 多半已 detach,反射取 Context 会失败,
         // onPlayerDestroyed(host) 会把 Int 当 host 用(hash=0 → 状态不清理/静音不解除)。
@@ -541,6 +543,9 @@ object BiliSponsorBlockHooks {
         // 补绑的 core 可能是新实例,进度观察者要跟着换
         PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
             onCoreProgress(module, hash, positionMs, durationMs)
+        }
+        PlayerSeekObserverBridge.register(module, contextHash, core) { hash, positionMs ->
+            onUserSeek(module, hash, positionMs)
         }
         VideoDirectorListener.noteContextHash(contextHash)
         // 光有 handle 不够:state 只能由 onVideoIds 创建。玩家重建后 Context 实例换了
@@ -637,6 +642,9 @@ object BiliSponsorBlockHooks {
         // 只挂控件回调会导致「点了播放器让控件显示出来才跳过」。core 这条链路与控件可见性无关。
         PlayerProgressObserverBridge.register(module, contextHash, core) { hash, positionMs, durationMs ->
             onCoreProgress(module, hash, positionMs, durationMs)
+        }
+        PlayerSeekObserverBridge.register(module, contextHash, core) { hash, positionMs ->
+            onUserSeek(module, hash, positionMs)
         }
 
         // 探针：从 widget 上尝试获取 director 服务。
@@ -834,6 +842,12 @@ object BiliSponsorBlockHooks {
         if (durationMs <= 0 || positionMs < 0 || positionMs > durationMs + 1000) return
         cancelDeferredTeardown(module, contextHash)
         sponsorBlockController?.onProgress(contextHash, positionMs, durationMs)
+    }
+
+    private fun onUserSeek(module: XposedModule, contextHash: Int, positionMs: Long) {
+        if (positionMs < 0) return
+        cancelDeferredTeardown(module, contextHash)
+        sponsorBlockController?.onUserSeek(contextHash, positionMs)
     }
 
     // 防止 setText 递归的标志

@@ -61,6 +61,8 @@ object SettingsKeys {
     /** 首页推荐隐藏整段推广卡片；播放页更多视频仅隐藏整段广告卡片。 */
     const val HIDE_FULL_VIDEO_LABEL_CARDS = "hide_full_video_label_cards"
 
+    const val SUPPRESS_SKIP_AFTER_MANUAL_SEEK = "suppress_skip_after_manual_seek"
+
     /** 类别 key → SponsorBlock category 字符串 */
     val CATEGORY_MAP = mapOf(
         CAT_SPONSOR to "sponsor",
